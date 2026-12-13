@@ -100,7 +100,7 @@ class ScreenRecordService : Service(), SensorEventListener {
         createChannel()
         val f = IntentFilter(Intent.ACTION_SCREEN_OFF)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(screenOffReceiver, f, Context.RECEIVER_NOTED_TO_UNEXPORTED ?: Context.RECEIVER_EXPORTED)
+            registerReceiver(screenOffReceiver, f, Context.RECEIVER_EXPORTED)
         } else {
             registerReceiver(screenOffReceiver, f)
         }
