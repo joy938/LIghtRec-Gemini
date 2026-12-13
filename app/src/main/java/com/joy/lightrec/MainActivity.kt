@@ -29,6 +29,26 @@ class MainActivity : Activity() {
         const val REQ_CAST = 101
     }
 
+
+    private var isLightTheme = false
+    private fun cPage() = if (isLightTheme) "#F8FAFC" else "#0B1320"
+    private fun cCard() = if (isLightTheme) "#FFFFFF" else "#131E30"
+    private fun cSub() = if (isLightTheme) "#F1F5F9" else "#0F172A"
+    private fun cStroke() = if (isLightTheme) "#CBD5E1" else "#24324A"
+    private fun cRowStroke() = if (isLightTheme) "#CBD5E1" else "#1E293B"
+    private fun cText() = if (isLightTheme) "#0F172A" else "#F8FAFC"
+    private fun cSubText() = if (isLightTheme) "#475569" else "#94A3B8"
+    private fun cChipBg() = if (isLightTheme) "#E2E8F0" else "#1E293B"
+    private fun cChipTxt() = if (isLightTheme) "#1E293B" else "#E2E8F0"
+    private fun cTrimTxt() = if (isLightTheme) "#0284C7" else "#38BDF8"
+    private fun cRedSoft() = if (isLightTheme) "#FEE2E2" else "#450A0A"
+    private fun cRedTxt() = if (isLightTheme) "#DC2626" else "#FCA5A5"
+
+    private fun toggleTheme() {
+        getSharedPreferences("theme_prefs", Context.MODE_PRIVATE).edit().putBoolean("is_light", !isLightTheme).apply()
+        recreate()
+    }
+
     private lateinit var audioButtons: List<Button>
     private lateinit var qualButtons: List<Button>
     private lateinit var fpsButtons: List<Button>
@@ -38,6 +58,8 @@ class MainActivity : Activity() {
     private lateinit var videoListContainer: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        isLightTheme = getSharedPreferences("theme_prefs", Context.MODE_PRIVATE).getBoolean("is_light", false)
+        setTheme(if (isLightTheme) android.R.style.Theme_DeviceDefault_Light_NoActionBar else android.R.style.Theme_DeviceDefault_NoActionBar)
         super.onCreate(savedInstanceState)
         buildUi()
         refreshControls()
@@ -59,7 +81,7 @@ class MainActivity : Activity() {
 
         val perms = ArrayList<String>()
         val audio = RecStore.getAudioMode(this)
-        if ((audio == RecStore.AUDIO_MIC || audio == RecStore.AUDIO_BOTH) &&
+        if (audio != RecStore.AUDIO_MUTE &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         ) {
             perms.add(Manifest.permission.RECORD_AUDIO)
@@ -137,7 +159,8 @@ class MainActivity : Activity() {
 
         val offOn = RecStore.isScreenOffStop(this)
         btnScreenOffToggle.text = if (offOn) "স্ক্রিন অফ করলে অটো থামবে: চালু" else "স্ক্রিন অফ করলে অটো থামবে: বন্ধ"
-        btnScreenOffToggle.background = roundBg(if (offOn) "#059669" else "#1E293B", 12)
+        btnScreenOffToggle.background = roundBg(if (offOn) "#059669" else cChipBg(), 12)
+        btnScreenOffToggle.setTextColor(Color.parseColor(if (offOn) "#FFFFFF" else cChipTxt()))
 
         btnStartRec.text = if (ScreenRecordService.isRecording) "⏹ রেকর্ডিং থামান" else "● ভিডিও শুরু করুন"
         btnStartRec.background = roundBg(if (ScreenRecordService.isRecording) "#991B1B" else "#DC2626", 16)
@@ -153,11 +176,11 @@ class MainActivity : Activity() {
         for (v in list) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundBg("#0F172A", 12, "#1E293B")
+                background = roundBg(cSub(), 12, cRowStroke())
                 setPadding(dp(12), dp(10), dp(12), dp(10))
             }
-            card.addView(makeText(v.name, 13f, "#F8FAFC", bold = true))
-            card.addView(makeText("${RecStore.formatDuration(v.durationMs)}  •  ${RecStore.formatSize(v.sizeBytes)}", 11.5f, "#94A3B8").apply {
+            card.addView(makeText(v.name, 13f, cText(), bold = true))
+            card.addView(makeText("${RecStore.formatDuration(v.durationMs)}  •  ${RecStore.formatSize(v.sizeBytes)}", 11.5f, cSubText()).apply {
                 setPadding(0, dp(2), 0, dp(8))
             })
 
@@ -173,8 +196,8 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "প্লেয়ার পাওয়া যায়নি", Toast.LENGTH_SHORT).show()
                 }
             })
-            row.addView(miniBtn("✂ ট্রিম", "#1E293B", "#38BDF8") { showTrimDialog(v) })
-            row.addView(miniBtn("শেয়ার", "#1E293B", "#E2E8F0") {
+            row.addView(miniBtn("✂ ট্রিম", cChipBg(), cTrimTxt()) { showTrimDialog(v) })
+            row.addView(miniBtn("শেয়ার", cChipBg(), cChipTxt()) {
                 val i = Intent(Intent.ACTION_SEND).apply {
                     type = "video/mp4"
                     putExtra(Intent.EXTRA_STREAM, v.uri)
@@ -182,7 +205,7 @@ class MainActivity : Activity() {
                 }
                 startActivity(Intent.createChooser(i, "ভিডিও শেয়ার করুন"))
             })
-            row.addView(miniBtn("মুছুন", "#450A0A", "#FCA5A5") {
+            row.addView(miniBtn("মুছুন", cRedSoft(), cRedTxt()) {
                 AlertDialog.Builder(this)
                     .setTitle("ভিডিও মুছবেন?")
                     .setMessage(v.name)
@@ -251,14 +274,21 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B1320")) }
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor(cPage())) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(26), dp(16), dp(26))
         }
 
-        root.addView(makeText("🔴 LightRec", 22f, "#F8FAFC", bold = true))
-        root.addView(makeText("হালকা স্ক্রিন রেকর্ডার • কোনো বাবল বা কাউন্টডাউন ছাড়াই", 12f, "#94A3B8").apply {
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headRow.addView(makeText("🔴 LightRec", 22f, cText(), bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        val btnTheme = miniBtn(if (isLightTheme) "🌙" else "☀️", cCard(), cText()) { toggleTheme() }
+        headRow.addView(btnTheme)
+        root.addView(headRow)
+        root.addView(makeText("হালকা স্ক্রিন রেকর্ডার • কোনো বাবল বা কাউন্টডাউন ছাড়াই", 12f, cSubText()).apply {
             setPadding(0, dp(3), 0, dp(14))
         })
 
@@ -278,11 +308,11 @@ class MainActivity : Activity() {
         // Settings Card
         val setCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg("#131E30", 18, "#24324A")
+            background = roundBg(cCard(), 18, cStroke())
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
-        setCard.addView(makeText("🎙 অডিও সোর্স", 13.5f, "#F8FAFC", bold = true))
+        setCard.addView(makeText("🎙 অডিও সোর্স", 13.5f, cText(), bold = true))
         val aRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val aRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bMic = optBtn("মাইক্রোফোন") { RecStore.setAudioMode(this, RecStore.AUDIO_MIC); refreshControls() }
@@ -295,7 +325,7 @@ class MainActivity : Activity() {
         setCard.addView(aRow1, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         setCard.addView(aRow2, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(12) })
 
-        setCard.addView(makeText("🎬 ভিডিও কোয়ালিটি", 13.5f, "#F8FAFC", bold = true))
+        setCard.addView(makeText("🎬 ভিডিও কোয়ালিটি", 13.5f, cText(), bold = true))
         val qRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val q360 = optBtn("360p") { RecStore.setQuality(this, RecStore.QUAL_360); refreshControls() }
         val q720 = optBtn("720p") { RecStore.setQuality(this, RecStore.QUAL_720); refreshControls() }
@@ -304,7 +334,7 @@ class MainActivity : Activity() {
         qRow.addView(q360, weightLp(1f, 6)); qRow.addView(q720, weightLp(1f, 6)); qRow.addView(q1080, weightLp(1f))
         setCard.addView(qRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(12) })
 
-        setCard.addView(makeText("⚡ ফ্রেম রেট (FPS)", 13.5f, "#F8FAFC", bold = true))
+        setCard.addView(makeText("⚡ ফ্রেম রেট (FPS)", 13.5f, cText(), bold = true))
         val fRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val f30 = optBtn("30 FPS") { RecStore.setFps(this, 30); refreshControls() }
         val f60 = optBtn("60 FPS") { RecStore.setFps(this, 60); refreshControls() }
@@ -327,15 +357,15 @@ class MainActivity : Activity() {
         // Video List Card
         val listCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg("#131E30", 18, "#24324A")
+            background = roundBg(cCard(), 18, cStroke())
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
         val listHead = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        listHead.addView(makeText("📁 রেকর্ড করা ভিডিও", 14.5f, "#F8FAFC", bold = true), LinearLayout.LayoutParams(0, -2, 1f))
-        listHead.addView(miniBtn("রিফ্রেশ", "#1E293B", "#94A3B8") { renderVideos() })
+        listHead.addView(makeText("📁 রেকর্ড করা ভিডিও", 14.5f, cText(), bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        listHead.addView(miniBtn("রিফ্রেশ", cChipBg(), cSubText()) { renderVideos() })
         listCard.addView(listHead)
         videoListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         listCard.addView(videoListContainer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })

@@ -37,7 +37,8 @@ import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
 import java.io.File
-import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 
 class ScreenRecordService : Service(), SensorEventListener {
@@ -68,12 +69,14 @@ class ScreenRecordService : Service(), SensorEventListener {
 
     // Mode 2: MediaCodec + MediaMuxer (INTERNAL / BOTH)
     @Volatile private var codecRunning = false
+    @Volatile private var muxStarted = false
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
     private var muxer: MediaMuxer? = null
     private var inputSurface: Surface? = null
     private var internalRecord: AudioRecord? = null
     private var micRecord: AudioRecord? = null
+    private var drainLatch: CountDownLatch? = null
 
     private var sensorManager: SensorManager? = null
     private var lastShakeTime = 0L
@@ -154,7 +157,6 @@ class ScreenRecordService : Service(), SensorEventListener {
         val aspect = dm.heightPixels.toFloat() / dm.widthPixels.coerceAtLeast(1).toFloat()
         var outW = if (dm.widthPixels <= dm.heightPixels) targetShort else (targetShort * (dm.widthPixels.toFloat() / dm.heightPixels)).toInt()
         var outH = if (dm.widthPixels <= dm.heightPixels) (targetShort * aspect).toInt() else targetShort
-        // Ensure even dimensions for hardware encoders
         outW = (outW / 2) * 2
         outH = (outH / 2) * 2
 
@@ -175,8 +177,10 @@ class ScreenRecordService : Service(), SensorEventListener {
         }
 
         if (!ok) {
-            Toast.makeText(this, "রেকর্ডিং শুরু করা যায়নি", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "রেকর্ডিং শুরু করা যায়নি (অনুমতি চেক করুন)", Toast.LENGTH_SHORT).show()
             cleanupResources()
+            tempFile?.delete()
+            tempFile = null
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -270,32 +274,38 @@ class ScreenRecordService : Service(), SensorEventListener {
                 .setBufferSizeInBytes(minBuf * 2)
                 .setAudioPlaybackCaptureConfig(capConfig)
                 .build()
+
+            if (intRec.state != AudioRecord.STATE_INITIALIZED) {
+                intRec.release()
+                return false
+            }
             intRec.startRecording()
             internalRecord = intRec
 
             var mRec: AudioRecord? = null
             if (includeMic) {
-                mRec = AudioRecord(
+                val r = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2
                 )
-                mRec.startRecording()
-                micRecord = mRec
+                if (r.state == AudioRecord.STATE_INITIALIZED) {
+                    r.startRecording()
+                    micRecord = r
+                    mRec = r
+                } else {
+                    r.release()
+                }
             }
 
-            virtualDisplay = proj.createVirtualDisplay(
-                "LightRec", w, h, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface, null, null
-            )
-
             muxer = MediaMuxer(tempFile!!.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxStarted = false
             codecRunning = true
+            val latch = CountDownLatch(2)
+            drainLatch = latch
 
             val muxLock = Any()
             var videoTrack = -1
             var audioTrack = -1
-            var muxStarted = false
 
             fun tryStartMuxer() {
                 if (!muxStarted && videoTrack >= 0 && audioTrack >= 0) {
@@ -304,29 +314,81 @@ class ScreenRecordService : Service(), SensorEventListener {
                 }
             }
 
-            // Video drain thread
-            Thread {
-                val info = MediaCodec.BufferInfo()
-                while (codecRunning) {
-                    val idx = try { vCodec.dequeueOutputBuffer(info, 10_000L) } catch (_: Exception) { -1 }
-                    if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        synchronized(muxLock) {
-                            videoTrack = muxer?.addTrack(vCodec.outputFormat) ?: -1
-                            tryStartMuxer()
-                        }
-                    } else if (idx >= 0) {
-                        val buf = vCodec.getOutputBuffer(idx)
-                        if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                            synchronized(muxLock) {
-                                if (muxStarted) {
-                                    buf.position(info.offset)
-                                    buf.limit(info.offset + info.size)
-                                    muxer?.writeSampleData(videoTrack, buf, info)
+            virtualDisplay = proj.createVirtualDisplay(
+                "LightRec", w, h, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surface, null, null
+            )
+
+            // Separate non-blocking mic ring buffer so mic.read() never stalls internal audio
+            val micRing = ByteArray(32_768)
+            var micWritePos = 0
+            var micReadPos = 0
+            var micAvail = 0
+            val micLock = Any()
+
+            if (mRec != null) {
+                Thread {
+                    val tmp = ByteArray(2048)
+                    while (codecRunning) {
+                        val n = try { mRec.read(tmp, 0, tmp.size) } catch (_: Exception) { -1 }
+                        if (n > 0) {
+                            synchronized(micLock) {
+                                for (i in 0 until n) {
+                                    micRing[micWritePos] = tmp[i]
+                                    micWritePos = (micWritePos + 1) % micRing.size
+                                    if (micAvail < micRing.size) micAvail++
+                                    else micReadPos = (micReadPos + 1) % micRing.size
                                 }
                             }
                         }
-                        vCodec.releaseOutputBuffer(idx, false)
                     }
+                }.start()
+            }
+
+            // Video drain thread
+            Thread {
+                val info = MediaCodec.BufferInfo()
+                var vBaseUs = -1L
+                var lastVideoPtsUs = -1L
+                try {
+                    while (true) {
+                        val idx = try { vCodec.dequeueOutputBuffer(info, 15_000L) } catch (_: Exception) { break }
+                        if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            synchronized(muxLock) {
+                                if (videoTrack < 0) {
+                                    videoTrack = muxer?.addTrack(vCodec.outputFormat) ?: -1
+                                    tryStartMuxer()
+                                }
+                            }
+                        } else if (idx >= 0) {
+                            val buf = vCodec.getOutputBuffer(idx)
+                            if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                synchronized(muxLock) {
+                                    if (muxStarted && videoTrack >= 0) {
+                                        if (vBaseUs < 0L) vBaseUs = info.presentationTimeUs
+                                        var pts = (info.presentationTimeUs - vBaseUs).coerceAtLeast(0L)
+                                        if (pts <= lastVideoPtsUs) pts = lastVideoPtsUs + 1L
+                                        lastVideoPtsUs = pts
+                                        val writeInfo = MediaCodec.BufferInfo().apply {
+                                            set(info.offset, info.size, pts, info.flags)
+                                        }
+                                        buf.position(info.offset)
+                                        buf.limit(info.offset + info.size)
+                                        try { muxer?.writeSampleData(videoTrack, buf, writeInfo) } catch (_: Exception) {}
+                                    }
+                                }
+                            }
+                            val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            try { vCodec.releaseOutputBuffer(idx, false) } catch (_: Exception) { break }
+                            if (eos) break
+                        } else if (!codecRunning && idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                            // Keep waiting briefly until EOS arrives after signalEndOfInputStream()
+                            continue
+                        }
+                    }
+                } finally {
+                    latch.countDown()
                 }
             }.start()
 
@@ -334,63 +396,104 @@ class ScreenRecordService : Service(), SensorEventListener {
             Thread {
                 val chunkBytes = 2048
                 val intBuf = ByteArray(chunkBytes)
-                val micBuf = ByteArray(chunkBytes)
+                val micPull = ByteArray(chunkBytes)
                 val mixBuf = ByteArray(chunkBytes)
                 val aInfo = MediaCodec.BufferInfo()
-                val baseNs = System.nanoTime()
+                var totalSamples = 0L
+                var eosSent = false
+                var lastAudioPtsUs = -1L
 
-                while (codecRunning) {
-                    val readInt = intRec.read(intBuf, 0, chunkBytes)
-                    val readMic = mRec?.read(micBuf, 0, chunkBytes) ?: 0
-                    if (readInt > 0) {
-                        val outBytes: ByteArray
-                        if (mRec != null && readMic > 0) {
-                            val pairs = minOf(readInt, readMic) / 2
-                            for (p in 0 until pairs) {
-                                val s1 = ((intBuf[p * 2 + 1].toInt() shl 8) or (intBuf[p * 2].toInt() and 0xFF)).toShort()
-                                val s2 = ((micBuf[p * 2 + 1].toInt() shl 8) or (micBuf[p * 2].toInt() and 0xFF)).toShort()
-                                val mixed = (s1.toInt() + s2.toInt()).coerceIn(-32768, 32767)
-                                mixBuf[p * 2] = (mixed and 0xFF).toByte()
-                                mixBuf[p * 2 + 1] = ((mixed shr 8) and 0xFF).toByte()
-                            }
-                            outBytes = mixBuf
-                        } else {
-                            outBytes = intBuf
-                        }
-
-                        val inIdx = try { aCodec.dequeueInputBuffer(5000L) } catch (_: Exception) { -1 }
-                        if (inIdx >= 0) {
-                            val inB = aCodec.getInputBuffer(inIdx)
-                            inB?.clear()
-                            inB?.put(outBytes, 0, readInt)
-                            val ptsUs = (System.nanoTime() - baseNs) / 1000L
-                            aCodec.queueInputBuffer(inIdx, 0, readInt, ptsUs, 0)
-                        }
-                    }
-
+                try {
                     while (true) {
-                        val outIdx = try { aCodec.dequeueOutputBuffer(aInfo, 0L) } catch (_: Exception) { -1 }
-                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            synchronized(muxLock) {
-                                audioTrack = muxer?.addTrack(aCodec.outputFormat) ?: -1
-                                tryStartMuxer()
-                            }
-                        } else if (outIdx >= 0) {
-                            val buf = aCodec.getOutputBuffer(outIdx)
-                            if (buf != null && aInfo.size > 0 && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                                synchronized(muxLock) {
-                                    if (muxStarted) {
-                                        buf.position(aInfo.offset)
-                                        buf.limit(aInfo.offset + aInfo.size)
-                                        muxer?.writeSampleData(audioTrack, buf, aInfo)
+                        if (codecRunning) {
+                            val readInt = try { intRec.read(intBuf, 0, chunkBytes) } catch (_: Exception) { -1 }
+                            if (readInt > 0) {
+                                val outBytes: ByteArray
+                                if (mRec != null) {
+                                    var pulled = 0
+                                    synchronized(micLock) {
+                                        val take = minOf(readInt, micAvail)
+                                        for (i in 0 until take) {
+                                            micPull[i] = micRing[micReadPos]
+                                            micReadPos = (micReadPos + 1) % micRing.size
+                                        }
+                                        micAvail -= take
+                                        pulled = take
+                                    }
+                                    val pairs = readInt / 2
+                                    val micPairs = pulled / 2
+                                    for (p in 0 until pairs) {
+                                        val s1 = ((intBuf[p * 2 + 1].toInt() shl 8) or (intBuf[p * 2].toInt() and 0xFF)).toShort().toInt()
+                                        val s2 = if (p < micPairs) ((micPull[p * 2 + 1].toInt() shl 8) or (micPull[p * 2].toInt() and 0xFF)).toShort().toInt() else 0
+                                        val mixed = (s1 + s2).coerceIn(-32768, 32767)
+                                        mixBuf[p * 2] = (mixed and 0xFF).toByte()
+                                        mixBuf[p * 2 + 1] = ((mixed shr 8) and 0xFF).toByte()
+                                    }
+                                    outBytes = mixBuf
+                                } else {
+                                    outBytes = intBuf
+                                }
+
+                                val inIdx = try { aCodec.dequeueInputBuffer(10_000L) } catch (_: Exception) { -1 }
+                                if (inIdx >= 0) {
+                                    val inB = aCodec.getInputBuffer(inIdx)
+                                    if (inB != null) {
+                                        inB.clear()
+                                        val putLen = minOf(readInt, inB.remaining())
+                                        inB.put(outBytes, 0, putLen)
+                                        val ptsUs = (totalSamples * 1_000_000L) / sampleRate
+                                        totalSamples += (putLen / 2)
+                                        aCodec.queueInputBuffer(inIdx, 0, putLen, ptsUs, 0)
                                     }
                                 }
                             }
-                            aCodec.releaseOutputBuffer(outIdx, false)
-                        } else {
-                            break
+                        } else if (!eosSent) {
+                            val inIdx = try { aCodec.dequeueInputBuffer(10_000L) } catch (_: Exception) { -1 }
+                            if (inIdx >= 0) {
+                                val ptsUs = (totalSamples * 1_000_000L) / sampleRate
+                                aCodec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                eosSent = true
+                            }
                         }
+
+                        var sawEos = false
+                        while (true) {
+                            val outIdx = try { aCodec.dequeueOutputBuffer(aInfo, 0L) } catch (_: Exception) { -1 }
+                            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                synchronized(muxLock) {
+                                    if (audioTrack < 0) {
+                                        audioTrack = muxer?.addTrack(aCodec.outputFormat) ?: -1
+                                        tryStartMuxer()
+                                    }
+                                }
+                            } else if (outIdx >= 0) {
+                                val buf = aCodec.getOutputBuffer(outIdx)
+                                if (buf != null && aInfo.size > 0 && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                    synchronized(muxLock) {
+                                        if (muxStarted && audioTrack >= 0) {
+                                            var pts = aInfo.presentationTimeUs.coerceAtLeast(0L)
+                                            if (pts <= lastAudioPtsUs) pts = lastAudioPtsUs + 1L
+                                            lastAudioPtsUs = pts
+                                            val writeInfo = MediaCodec.BufferInfo().apply {
+                                                set(aInfo.offset, aInfo.size, pts, aInfo.flags)
+                                            }
+                                            buf.position(aInfo.offset)
+                                            buf.limit(aInfo.offset + aInfo.size)
+                                            try { muxer?.writeSampleData(audioTrack, buf, writeInfo) } catch (_: Exception) {}
+                                        }
+                                    }
+                                }
+                                if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) sawEos = true
+                                try { aCodec.releaseOutputBuffer(outIdx, false) } catch (_: Exception) { sawEos = true; break }
+                                if (sawEos) break
+                            } else {
+                                break
+                            }
+                        }
+                        if (sawEos || (!codecRunning && eosSent)) break
                     }
+                } finally {
+                    latch.countDown()
                 }
             }.start()
 
@@ -410,10 +513,10 @@ class ScreenRecordService : Service(), SensorEventListener {
         handler.removeCallbacks(timerTick)
         unregisterShake()
 
-        val savedTemp = tempFile
         cleanupResources()
 
-        if (savedTemp != null) {
+        val savedTemp = tempFile
+        if (savedTemp != null && savedTemp.exists() && savedTemp.length() > 1024L) {
             val uri = RecStore.saveFileToMediaStore(this, savedTemp)
             handler.post {
                 Toast.makeText(
@@ -422,18 +525,29 @@ class ScreenRecordService : Service(), SensorEventListener {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+        } else {
+            savedTemp?.delete()
+            handler.post {
+                Toast.makeText(this, "রেকর্ডিং ডেটা পাওয়া যায়নি", Toast.LENGTH_SHORT).show()
+            }
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun cleanupResources() {
-        codecRunning = false
         try { mediaRecorder?.stop() } catch (_: Exception) {}
         try { mediaRecorder?.release() } catch (_: Exception) {}
         mediaRecorder = null
 
-        try { Thread.sleep(120L) } catch (_: Exception) {}
+        // Stop virtual display & signal EOS cleanly before stopping muxer
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+
+        codecRunning = false
+        try { videoCodec?.signalEndOfInputStream() } catch (_: Exception) {}
+        try { drainLatch?.await(2500L, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+        drainLatch = null
 
         try { internalRecord?.stop() } catch (_: Exception) {}
         try { internalRecord?.release() } catch (_: Exception) {}
@@ -451,15 +565,15 @@ class ScreenRecordService : Service(), SensorEventListener {
         try { audioCodec?.release() } catch (_: Exception) {}
         audioCodec = null
 
-        try { muxer?.stop() } catch (_: Exception) {}
+        if (muxStarted) {
+            try { muxer?.stop() } catch (_: Exception) {}
+        }
         try { muxer?.release() } catch (_: Exception) {}
         muxer = null
+        muxStarted = false
 
         try { inputSurface?.release() } catch (_: Exception) {}
         inputSurface = null
-
-        try { virtualDisplay?.release() } catch (_: Exception) {}
-        virtualDisplay = null
 
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
